@@ -3,6 +3,11 @@ import SwiftUI
 
 struct TaskTable: View {
     let tasks: [TaskDetails]
+    let groups: [OverviewSection: [TaskDetails]]
+    let sections: [OverviewSection]
+    @Binding var collapsed: Set<OverviewSection>
+    let mode: WeekMode
+    @Environment(\.accessibilityReduceMotion) private var reduced
     let view: TaskView
     let now: Date
     let theme: WorkspaceTheme
@@ -13,10 +18,10 @@ struct TaskTable: View {
     let delete: (Set<UUID>) -> Void
 
     var body: some View {
-        Table(tasks, selection: $selection, sortOrder: $sortOrder) {
+        Table(of: TaskDetails.self, selection: $selection, sortOrder: $sortOrder) {
             TableColumn("Task", value: \.title, content: taskCell)
                 .width(min: 165, ideal: 260)
-            TableColumn(view == .milestones ? "Key date" : "Due date",
+            TableColumn(view == .milestones ? "Key date" : view == .overview ? "Date" : "Due date",
                         value: view == .milestones ? \.keyDateSort : \.dueDateSort,
                         content: dateLabel)
                 .width(min: 94, ideal: 112)
@@ -26,11 +31,58 @@ struct TaskTable: View {
                 .width(min: 80, ideal: 96)
             TableColumn("Course / project", value: \.project, content: projectLabel)
                 .width(min: 106, ideal: 136)
+        } rows: {
+            if view == .overview {
+                ForEach(sections) { section in
+                    Section(isExpanded: expansion(section)) {
+                        ForEach(groups[section] ?? []) { task in TableRow(task) }
+                    } header: {
+                        HStack(spacing: Space.sm) {
+                            Text(section == .upcoming && mode == .rolling ? "Later" : section.rawValue)
+                                .workspaceType(.label)
+                            Text("\(groups[section]?.count ?? 0)").monospacedDigit().foregroundStyle(theme.muted)
+                        }.padding(.vertical, Space.xs)
+                    }
+                }
+            } else {
+                ForEach(tasks) { task in TableRow(task) }
+            }
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .scrollContentBackground(.hidden)
         .background(theme.paper)
         .taskRowActions(tasks: tasks, selection: selection, open: open, toggle: toggle, delete: delete)
+    }
+
+    private func expansion(_ section: OverviewSection) -> Binding<Bool> {
+        Binding(get: { !collapsed.contains(section) }, set: { expanded in
+            withAnimation(reduced ? nil : WorkspaceMotion.page) {
+                if expanded { collapsed.remove(section) }
+                else {
+                    collapsed.insert(section)
+                    selection.subtract((groups[section] ?? []).map(\.id))
+                }
+            }
+        })
+    }
+
+    private func selectRange(_ start: Int, _ end: Int) {
+        let range = min(start,end)...max(start,end)
+        if view != .overview {
+            selection = Set(tasks.indices.filter(range.contains).map { tasks[$0].id })
+            return
+        }
+        var row = 0
+        var ids = Set<UUID>()
+        for section in sections {
+            row += 1
+            if collapsed.contains(section) { continue }
+            for task in groups[section] ?? [] {
+                if range.contains(row) { ids.insert(task.id) }
+                row += 1
+            }
+        }
+        selection = ids
     }
 
     private func taskCell(_ task: TaskDetails) -> some View {
@@ -40,15 +92,13 @@ struct TaskTable: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 18, height: 24)
                 .overlay {
-                    TaskRangeHandle { start, end in
-                        guard tasks.indices.contains(start), tasks.indices.contains(end) else { return }
-                        selection = Set(tasks[min(start, end)...max(start, end)].map(\.id))
-                    }
+                    TaskRangeHandle(selectRange: selectRange)
                 }
                 .help("Drag to select a range of tasks")
                 .accessibilityHidden(true)
             TaskCompletionButton(task: task, compact: true) { toggle(task) }
             Text(task.title)
+                .strikethrough(task.status == .done, color: theme.muted.opacity(0.6))
                 .workspaceType(.task)
                 .foregroundStyle(task.status == .done ? theme.muted : .primary)
                 .lineLimit(1)
@@ -59,7 +109,7 @@ struct TaskTable: View {
     }
 
     private func dateLabel(_ task: TaskDetails) -> some View {
-        let date = TaskDateDisplay(task: task, view: view, now: now)
+        let date = TaskDateDisplay(task: task, view: view, now: now, mode: mode)
         return VStack(alignment: .leading, spacing: 2) {
             Label {
                 Text(date.label).monospacedDigit().lineLimit(1)
@@ -106,7 +156,8 @@ struct TaskTable: View {
                     }
                 }
             }
-            .frame(height: 5)
+            .frame(height: 4)
+            .animation(reduced ? nil : WorkspaceMotion.panel, value: progress)
             .accessibilityHidden(true)
 
             Text("\(progress)%")
@@ -189,8 +240,8 @@ struct TaskDateDisplay {
     let clock: String?
     let fullLabel: String
 
-    init(task: TaskDetails, view: TaskView, now: Date) {
-        let usesKeyDate = view == .milestones
+    init(task: TaskDetails, view: TaskView, now: Date, mode: WeekMode) {
+        let usesKeyDate = view == .milestones || (view == .overview && SnapshotWeek(now: now, mode: mode).usesKeyDate(for: task))
         let key = usesKeyDate ? task.keyDate : task.due
         let time = usesKeyDate ? task.keyTime : task.dueTime
         let date = key.flatMap { Day.date($0) }
@@ -198,7 +249,8 @@ struct TaskDateDisplay {
         let tomorrow = Day.calendar.date(byAdding: .day, value: 1, to: now).map { Day.key($0) }
         overdue = !usesKeyDate && task.status != .done &&
             (key.map { Day.isPast(day: $0, time: time, now: now) } ?? false)
-        clock = time.flatMap { Day.timeLabel($0) }
+        let formatted = time.flatMap { Day.timeLabel($0) }
+        clock = usesKeyDate && view == .overview ? (formatted.map { "Key · " + $0 } ?? "Key date") : formatted
         if key == today {
             label = "Today"
         } else if let key, key == tomorrow {

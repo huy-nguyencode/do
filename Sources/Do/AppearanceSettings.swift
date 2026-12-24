@@ -35,6 +35,10 @@ struct WorkspaceSettings: View {
     let exportBackup: () -> Void
     let importBackup: () -> Void
 
+    let restoreBackup: () -> Void
+    let showBackups: () -> Void
+    @AppStorage("weekMode") private var mode: WeekMode = .sunday
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Space.xxl) {
@@ -57,6 +61,14 @@ struct WorkspaceSettings: View {
 
                 Divider().overlay(theme.line)
 
+                VStack(alignment: .leading, spacing: Space.md) {
+                    WorkspaceHeading(title: "Overview", color: theme.ink, role: .section)
+                    Picker("Schedule", selection: $mode) {
+                        ForEach(WeekMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Text("Unfinished overdue tasks always carry forward.").foregroundStyle(theme.muted)
+                }
+                Divider().overlay(theme.line)
                 VStack(alignment: .leading, spacing: Space.md) {
                     WorkspaceHeading(title: "Typography", color: theme.ink, role: .section)
                     Picker("Text size", selection: $textSize) {
@@ -96,7 +108,7 @@ struct WorkspaceSettings: View {
 
                 VStack(alignment: .leading, spacing: Space.md) {
                     WorkspaceHeading(title: "Backups", color: theme.ink, role: .section)
-                    Text("Export a copy of your tasks or import tasks from a Do backup.")
+                    Text("Do keeps the last 20 versions on this Mac. Import adds missing tasks. Restore replaces the list after confirmation.")
                         .workspaceType(.body)
                         .lineSpacing(Space.xs)
                         .foregroundStyle(theme.muted)
@@ -104,7 +116,9 @@ struct WorkspaceSettings: View {
                         Button("Export Backup…", action: exportBackup)
                             .keyboardShortcut("e", modifiers: [.command, .shift])
                         Button("Import Backup…", action: importBackup)
+                        Button("Restore…", action: restoreBackup)
                     }
+                    Button("Show Automatic Backups", action: showBackups).buttonStyle(.link)
                 }
             }
             .workspaceType(.body)

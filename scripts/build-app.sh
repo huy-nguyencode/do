@@ -14,7 +14,7 @@ mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 install -m 755 "$bin_dir/Do" "$app_dir/Contents/MacOS/Do"
 install -m 644 scripts/Info.plist "$app_dir/Contents/Info.plist"
 
-swift scripts/draw-icon.swift "$app_dir/Contents/Resources/Do.icns"
+install -m 644 scripts/Do.icns "$app_dir/Contents/Resources/Do.icns"
 codesign --force --options runtime --sign - "$app_dir"
 codesign --verify --strict "$app_dir"
 

@@ -18,11 +18,25 @@ struct WorkspaceView: View {
     @ViewState private var sidebarVisibility: NavigationSplitViewVisibility = .all
     @FocusState private var searchFocused: Bool
     @ViewState private var selection: Set<UUID> = []
-    @ViewState private var rulesByView: [TaskView: [TaskSortRule]] = [:]
+    @AppStorage("weekMode") private var mode: WeekMode = .sunday
+    @AppStorage("sortPreferences") private var savedRules = Data()
+    @Environment(\.undoManager) private var undo
+    @ViewState private var history = NSObject()
+    @ViewState private var restoring = false
+    @ViewState private var candidate: [TaskDetails]?
+    @ViewState private var focusGroup: OverviewSection?
+    @ViewState private var collapsed: Set<OverviewSection> = [.completed]
+    private var rulesByView: [String: [TaskSortRule]] {
+        (try? JSONDecoder().decode([String: [TaskSortRule]].self, from: savedRules)) ?? [:]
+    }
 
     private var sortRules: Binding<[TaskSortRule]> {
-        let destination = view
-        return Binding(get: { rulesByView[destination, default: []] }, set: { rulesByView[destination] = $0 })
+        let destination = view.rawValue
+        return Binding(get: { rulesByView[destination, default: []] }, set: {
+            var rules = rulesByView
+            rules[destination] = $0
+            if let data = try? JSONEncoder().encode(rules) { savedRules = data }
+        })
     }
 
     private var sortOrder: Binding<[KeyPathComparator<TaskDetails>]> {
@@ -83,11 +97,20 @@ struct WorkspaceView: View {
         index.projects
     }
 
-    var body: some View {
+    private func sections(_ result: WorkspaceIndex.Result) -> [OverviewSection] {
+        OverviewSection.allCases.filter { result.groups[$0] != nil && (focusGroup == nil || focusGroup == $0) }
+    }
+
+    private func shown(_ result: WorkspaceIndex.Result) -> [TaskDetails] {
+        guard view == .overview else { return result.rows }
+        return sections(result).filter { !collapsed.contains($0) }.flatMap { result.groups[$0] ?? [] }
+    }
+
+    private var workspace: some View {
         TimelineView(.everyMinute) { timeline in
             let result = index.result(for: view, now: timeline.date, query: .init(project: project, status: statusFilter,
                 term: search.trimmingCharacters(in: .whitespacesAndNewlines), order: sortOrder.wrappedValue))
-            let visible = result.rows
+            let visible = shown(result)
             let visibleSelection = Set(visible.lazy.filter { selection.contains($0.id) }.map(\.id))
             let selectedTask = visibleSelection.count == 1 ? visible.first { visibleSelection.contains($0.id) } : nil
             NavigationSplitView(columnVisibility: $sidebarVisibility) {
@@ -97,7 +120,9 @@ struct WorkspaceView: View {
                     if showingSettings {
                         WorkspaceSettings(appearance: $appearance, headings: $headingTypography, textSize: $textSize,
                                           theme: theme, projects: projects, deleteProject: deleteProject,
-                                          exportBackup: exportBackup, importBackup: { importing = true })
+                                          exportBackup: exportBackup, importBackup: { restoring = false; importing = true },
+                                          restoreBackup: { restoring = true; importing = true },
+                                          showBackups: showBackups)
                             .transition(.opacity)
                     } else {
                         HStack(spacing: 0) {
@@ -158,15 +183,24 @@ struct WorkspaceView: View {
                 }
             }
             .navigationSplitViewStyle(.balanced)
+            .onChange(of: result.summary, initial: true) { _, counts in
+                if let focusGroup, counts[focusGroup] == nil { self.focusGroup = nil }
+            }
             .onChange(of: visibleSelection, initial: true) { _, ids in
                 if selection != ids { selection = ids }
             }
+        }
+        .onChange(of: mode, initial: true) { _, value in
+            if index.mode != value { index = WorkspaceIndex(tasks, mode: value); focusGroup = nil }
         }
         .frame(minWidth: 840, minHeight: 540)
         .tint(theme.action)
         .environment(\.headingTypography, headingTypography)
         .environment(\.workspaceTextSize, textSize)
-        .overlay {
+    }
+
+    private var interactions: some View {
+        workspace.overlay {
             if dropTargeted {
                 RoundedRectangle(cornerRadius: Corner.overlay)
                     .strokeBorder(theme.action, style: StrokeStyle(lineWidth: 2, dash: [6, 5]))
@@ -208,7 +242,27 @@ struct WorkspaceView: View {
         .fileExporter(isPresented: $exporting, document: backup, contentType: .json, defaultFilename: "Do Backup") { result in
             if case .failure(let error) = result { report(error) }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json], onCompletion: importBackup)
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.json], onCompletion: { importBackup($0, restore: restoring) })
+    }
+
+    var body: some View {
+        interactions.confirmationDialog("Replace all tasks?", isPresented: Binding(get: { candidate != nil },
+            set: { if !$0 { candidate = nil } }), titleVisibility: .visible, presenting: candidate) { records in
+            Button("Restore \(records.count) Tasks", role: .destructive) {
+                do {
+                    try commit(records)
+                    editor = nil
+                    selection = []
+                    project = ""
+                    statusFilter = nil
+                    search = ""
+                    changeView(.allTasks)
+                } catch { report(error) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { records in
+            Text("Your \(tasks.count) current tasks will be replaced by \(records.count) tasks. Do saves the previous version first.")
+        }
         .alert(item: $notice) { item in
             Alert(title: Text(item.title), message: Text(item.message), dismissButton: .default(Text("OK")))
         }
@@ -224,7 +278,14 @@ struct WorkspaceView: View {
             Button(deleteLabel, role: .destructive) { deleteTasks(ids) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This permanently removes the selected tasks.")
+            Text("You can undo this with ⌘Z.")
+        }
+        .onChange(of: search) { _, term in
+            if !term.isEmpty { collapsed = []; focusGroup = nil }
+        }
+        .onChange(of: statusFilter) { _, value in
+            focusGroup = nil
+            if value == .done { collapsed.remove(.completed) }
         }
         .onChange(of: projects) { _, available in
             if !project.isEmpty && !available.contains(project) { project = "" }
@@ -244,12 +305,12 @@ struct WorkspaceView: View {
             .padding(.horizontal, Space.lg)
             .padding(.top, Space.xxl)
 
-            List(selection: Binding<TaskView?>(get: { showingSettings ? nil : view }, set: { destination in
-                if let destination { changeView(destination) }
-            })) {
+            List {
                 ForEach(destinations) { item in
                     let count = counts[item, default: 0]
-                    Label {
+                    let active = !showingSettings && view == item
+                    Button { changeView(item) } label: {
+                        Label {
                         HStack(spacing: Space.sm) {
                             Text(item.title)
                                 .workspaceType(.navigation)
@@ -273,7 +334,14 @@ struct WorkspaceView: View {
                     }
                     .padding(.vertical, Space.xs)
                     .accessibilityElement(children: .combine)
-                    .tag(item)
+                    .foregroundStyle(theme.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .listRowBackground(RoundedRectangle(cornerRadius: Corner.control)
+                        .fill(theme.ink.opacity(active ? 0.10 : 0)))
                 }
             }
             .listStyle(.sidebar)
@@ -343,14 +411,21 @@ struct WorkspaceView: View {
     }
 
     private func main(_ result: WorkspaceIndex.Result, now: Date) -> some View {
-        let visible = result.rows
+        let visible = shown(result)
         let showSummary = view == .overview && result.sectionCount > 0
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: Space.lg) {
-                WorkspaceHeading(title: view.title, color: theme.ink)
+                HStack(alignment: .firstTextBaseline) {
+                    WorkspaceHeading(title: view.title, color: theme.ink)
+                    Spacer()
+                    if view == .overview {
+                        Text(now, format: .dateTime.weekday(.wide).month(.abbreviated).day())
+                            .workspaceType(.metadata).foregroundStyle(theme.muted).lineLimit(1)
+                    }
+                }
                     .fixedSize(horizontal: false, vertical: true)
                 if showSummary {
-                    OverviewSummary(total: visible.count, groups: result.summary, theme: theme, navigate: changeView)
+                    OverviewSummary(groups: result.summary, theme: theme, focus: $focusGroup, collapsed: $collapsed)
                 }
             }
             .padding(.horizontal, Space.xl)
@@ -363,11 +438,11 @@ struct WorkspaceView: View {
                     .padding(.bottom, Space.sm)
             }
 
-            if visible.isEmpty {
+            if result.rows.isEmpty {
                 emptyState(hasFilter: !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !project.isEmpty || statusFilter != nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TaskTable(tasks: visible, view: view, now: now, theme: theme, selection: $selection,
+                TaskTable(tasks: visible, groups: result.groups, sections: sections(result), collapsed: $collapsed, mode: index.mode, view: view, now: now, theme: theme, selection: $selection,
                           sortOrder: sortOrder, open: { request(.open($0)) }, toggle: toggleTask, delete: requestDeletion)
                     .padding(.horizontal, Space.md)
             }
@@ -432,7 +507,7 @@ struct WorkspaceView: View {
                     project = ""
                     statusFilter = nil
                 }
-            } else if firstTask {
+            } else {
                 VStack(spacing: Space.sm) {
                     Button { request(.new) } label: {
                         Text("New Task")
@@ -456,6 +531,7 @@ struct WorkspaceView: View {
 
     private func changeView(_ destination: TaskView) {
         showingSettings = false
+        focusGroup = nil
         guard view != destination else { return }
         selection = []
         view = destination
@@ -505,12 +581,12 @@ struct WorkspaceView: View {
     private func toggleTask(_ task: TaskDetails) {
         guard let index = tasks.firstIndex(where: { $0.id == task.id }) else { return }
         var replacement = tasks
-        replacement[index].setStatus(task.status == .done ? .todo : .done)
+        replacement[index].toggleCompletion()
         do {
             try commit(replacement, animating: true)
             if let current = editor, current.id == task.id {
                 var draft = current.draft
-                draft.setStatus(replacement[index].status)
+                draft.toggleCompletion()
                 editor = EditorSession(original: replacement[index], draft: draft)
             }
         } catch {
@@ -554,9 +630,23 @@ struct WorkspaceView: View {
     }
 
     private func commit(_ replacement: [TaskDetails], animating: Bool = false) throws {
+        let prior = tasks
+        guard prior != replacement else { return }
         try store.save(replacement)
+        undo?.levelsOfUndo = 30
+        undo?.registerUndo(withTarget: history) { _ in
+            do {
+                try commit(prior, animating: true)
+                if let session = editor, !session.hasChanges, session.original != nil {
+                    editor = prior.first(where: { $0.id == session.id }).map { EditorSession(original: $0, draft: $0) }
+                }
+                selection = []
+                focusGroup = nil
+            } catch { report(error) }
+        }
+        undo?.setActionName("Task Change")
         withAnimation(animating && !reduceMotion ? WorkspaceMotion.page : nil) {
-            index = WorkspaceIndex(replacement)
+            index = WorkspaceIndex(replacement, mode: mode)
         }
     }
 
@@ -569,7 +659,14 @@ struct WorkspaceView: View {
         }
     }
 
-    private func importBackup(_ result: Result<URL, Error>) {
+    private func showBackups() {
+        do {
+            try store.prepareBackups()
+            NSWorkspace.shared.open(store.backups)
+        } catch { report(error) }
+    }
+
+    private func importBackup(_ result: Result<URL, Error>, restore: Bool = false) {
         guard !readingBackup else {
             notice = Notice(title: "Import in progress", message: "Wait for the current backup to finish importing.")
             return
@@ -582,6 +679,14 @@ struct WorkspaceView: View {
                 let imported = try await Task.detached(priority: .userInitiated) {
                     try TaskStore.importBackup(at: url)
                 }.value
+                if restore {
+                    guard editor?.hasChanges != true else {
+                        notice = Notice(title: "Unsaved changes", message: "Save or close the task editor before restoring.")
+                        return
+                    }
+                    candidate = imported.tasks
+                    return
+                }
                 let existing = Set(tasks.map(\.id))
                 let additions = imported.tasks.filter { !existing.contains($0.id) }
                 if !additions.isEmpty { try commit(tasks + additions) }

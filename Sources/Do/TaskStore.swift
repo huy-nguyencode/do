@@ -108,6 +108,30 @@ struct TaskStore {
         }
     }
 
+    var backups: URL { url.deletingLastPathComponent().appendingPathComponent("Backups", isDirectory: true) }
+
+    func prepareBackups() throws {
+        guard mkdir(backups.path, 0o700) == 0 || errno == EEXIST else { throw Self.systemError() }
+        let fd = open(backups.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Self.systemError() }
+        defer { close(fd) }
+        try Self.restrictPermissions(fd, mode: 0o700)
+    }
+
+    private func snapshot() throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        try prepareBackups()
+        let name = "Do-\(Int(Date().timeIntervalSince1970 * 1000000))-\(UUID()).json"
+        try fm.copyItem(at: url, to: backups.appendingPathComponent(name))
+        let history = try fm.contentsOfDirectory(atPath: backups.path)
+            .filter { $0.range(of: #"^Do-[0-9]+-[A-F0-9-]{36}\.json$"#, options: .regularExpression) != nil }
+            .sorted(by: >)
+        for expired in history.dropFirst(20) {
+            try? fm.removeItem(at: backups.appendingPathComponent(expired))
+        }
+    }
+
     func save(_ tasks: [TaskDetails]) throws {
         let data = try Self.encode(tasks)
         var template = Array(url.deletingLastPathComponent().appendingPathComponent(".Do-XXXXXX").path.utf8CString)
@@ -118,6 +142,7 @@ struct TaskStore {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         try handle.write(contentsOf: data)
         try handle.close()
+        try snapshot()
         guard rename(path, url.path) == 0 else { throw Self.systemError() }
     }
 

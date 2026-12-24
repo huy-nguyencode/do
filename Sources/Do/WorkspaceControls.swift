@@ -3,7 +3,7 @@ import SwiftUI
 private typealias ControlState<Value> = SwiftUI.State<Value>
 
 enum WorkspaceMotion {
-    static let panel = Animation.smooth(duration: 0.28)
+    static let panel = Animation.smooth(duration: 0.23)
     static let page = Animation.easeInOut(duration: 0.19)
     static let feedback = Animation.easeOut(duration: 0.14)
 }

@@ -21,7 +21,16 @@ struct TaskDetails: Codable, Identifiable, Equatable {
     var keyTime: String?
     var createdAt = Date()
 
+    var previousProgress: Int?
+
+    mutating func toggleCompletion() {
+        if status == .done { setProgress(previousProgress ?? 0) }
+        else { setStatus(.done) }
+    }
+
     mutating func setStatus(_ value: TaskStatus) {
+        if value == .done && status != .done { previousProgress = progress }
+        if value != .done { previousProgress = nil }
         status = value
         switch value {
         case .todo: progress = 0
@@ -31,6 +40,8 @@ struct TaskDetails: Codable, Identifiable, Equatable {
     }
 
     mutating func setProgress(_ value: Int) {
+        if value >= 100 && status != .done { previousProgress = progress }
+        if value < 100 { previousProgress = nil }
         progress = min(100, max(0, value))
         switch progress {
         case 0: status = .todo
@@ -50,6 +61,7 @@ struct TaskDetails: Codable, Identifiable, Equatable {
               (keyTime == nil || (keyDate != nil && keyTime.flatMap { Day.timeDate($0) } != nil)) else {
             throw TaskError.invalidTime
         }
+        if let previousProgress, !(0...99).contains(previousProgress) { self.previousProgress = nil }
         setStatus(status)
     }
 }
@@ -178,8 +190,8 @@ enum TaskView: String, CaseIterable, Identifiable {
         }
     }
 
-    func visibleTasks(_ tasks: [TaskDetails], now: Date, calendar: Calendar = Day.calendar) -> [TaskDetails] {
-        let window = TaskDateWindow(now: now, calendar: calendar)
+    func visibleTasks(_ tasks: [TaskDetails], now: Date, calendar: Calendar = Day.calendar, mode: WeekMode = .sunday) -> [TaskDetails] {
+        let window = TaskDateWindow(now: now, calendar: calendar, mode: mode)
         return tasks.filter { window.includes($0, in: self) }.sorted {
             func sortDate(_ task: TaskDetails) -> String {
                 if self == .milestones || (self == .overview && window.week.usesKeyDate(for: task)) {
@@ -201,17 +213,18 @@ private struct TaskDateWindow {
     let upcomingEnd: String
     let week: SnapshotWeek
 
-    init(now: Date, calendar: Calendar) {
+    init(now: Date, calendar: Calendar, mode: WeekMode) {
         today = Day.key(now, calendar: calendar)
         upcomingEnd = calendar.date(byAdding: .day, value: 7, to: now)
             .map { Day.key($0, calendar: calendar) } ?? today
-        week = SnapshotWeek(now: now, calendar: calendar)
+        week = SnapshotWeek(now: now, calendar: calendar, mode: mode)
     }
 
     func includes(_ task: TaskDetails, in view: TaskView) -> Bool {
         switch view {
         case .overview:
-            week.contains(day: task.due, time: task.dueTime) ||
+            (task.status != .done && week.beforeStart(day: task.due, time: task.dueTime)) ||
+                week.contains(day: task.due, time: task.dueTime) ||
                 week.contains(day: task.keyDate, time: task.keyTime)
         case .allTasks: true
         case .today: task.status != .done && task.due.map { $0 <= today } == true
@@ -226,6 +239,7 @@ private struct TaskDateWindow {
 final class WorkspaceIndex {
     let tasks: [TaskDetails]
     let projects: [String]
+    let mode: WeekMode
     private var window: TaskDateWindow?
     private var sidebarCounts: [TaskView: Int] = [:]
     private var lastView: TaskView?
@@ -241,15 +255,18 @@ final class WorkspaceIndex {
     struct Result {
         let rows: [TaskDetails]
         let sectionCount: Int
-        let summary: [OverviewSection: Int]
+        let groups: [OverviewSection: [TaskDetails]]
+        var summary: [OverviewSection: Int] { groups.mapValues(\.count) }
     }
 
+    private var lastMinute: Int?
     private var lastQuery: Query?
     private var lastResult: Result?
 
     func result(for view: TaskView, now: Date, query: Query) -> Result {
         let section = rows(view, now: now)
-        if lastQuery == query, let lastResult { return lastResult }
+        let minute = view == .overview ? Int(now.timeIntervalSince1970 / 60) : 0
+        if lastMinute == minute, lastQuery == query, let lastResult { return lastResult }
         var visible = section
         if !query.project.isEmpty || query.status != nil || !query.term.isEmpty {
             visible = section.filter { task in
@@ -260,21 +277,23 @@ final class WorkspaceIndex {
             }
         }
         if !query.order.isEmpty { visible.sort(using: query.order) }
-        let summary = view == .overview ? OverviewSection.group(visible, now: now).mapValues(\.count) : [:]
-        let result = Result(rows: visible, sectionCount: section.count, summary: summary)
+        let summary = view == .overview ? OverviewSection.group(visible, now: now, mode: mode) : [:]
+        let result = Result(rows: visible, sectionCount: section.count, groups: summary)
+        lastMinute = minute
         lastQuery = query
         lastResult = result
         return result
     }
 
-    init(_ tasks: [TaskDetails]) {
+    init(_ tasks: [TaskDetails], mode: WeekMode = .sunday) {
+        self.mode = mode
         self.tasks = tasks
         projects = Set(tasks.lazy.map(\.project).filter { !$0.isEmpty })
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     private func refresh(now: Date, calendar: Calendar) {
-        let current = TaskDateWindow(now: now, calendar: calendar)
+        let current = TaskDateWindow(now: now, calendar: calendar, mode: mode)
         guard current.today != window?.today || current.week.start != window?.week.start ||
                 current.upcomingEnd != window?.upcomingEnd else { return }
         window = current
@@ -291,7 +310,7 @@ final class WorkspaceIndex {
         refresh(now: now, calendar: calendar)
         if view != lastView {
             lastResult = nil
-            lastRows = view.visibleTasks(tasks, now: now, calendar: calendar)
+            lastRows = view.visibleTasks(tasks, now: now, calendar: calendar, mode: mode)
             lastView = view
         }
         return lastRows
@@ -303,21 +322,34 @@ final class WorkspaceIndex {
     }
 }
 
+enum WeekMode: String, CaseIterable {
+    case sunday = "Sunday at 7 AM"
+    case monday = "Monday at midnight"
+    case rolling = "Next 7 days including today"
+}
+
 struct SnapshotWeek {
     let start: Date
     let end: Date
     private let startKey: String
     private let endKey: String
 
-    init(now: Date, calendar: Calendar = Day.calendar) {
-        let daysSinceSunday = calendar.component(.weekday, from: now) - 1
+    init(now: Date, calendar: Calendar = Day.calendar, mode: WeekMode = .sunday) {
+        let hour = mode == .sunday ? 7 : 0
+        let cutoff = mode == .sunday ? "07:00" : "00:00"
+        let offset = mode == .rolling ? 0 : (calendar.component(.weekday, from: now) + (mode == .sunday ? 6 : 5)) % 7
         let today = calendar.startOfDay(for: now)
-        let sunday = calendar.date(byAdding: .day, value: -daysSinceSunday, to: today) ?? today
-        let boundary = calendar.date(bySettingHour: 7, minute: 0, second: 0, of: sunday) ?? sunday
+        let anchor = calendar.date(byAdding: .day, value: -offset, to: today) ?? today
+        let boundary = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: anchor) ?? anchor
         start = now < boundary ? calendar.date(byAdding: .day, value: -7, to: boundary) ?? boundary : boundary
         end = calendar.date(byAdding: .day, value: 7, to: start) ?? start
-        startKey = Day.sortKey(day: Day.key(start, calendar: calendar), time: "07:00")
-        endKey = Day.sortKey(day: Day.key(end, calendar: calendar), time: "07:00")
+        startKey = Day.sortKey(day: Day.key(start, calendar: calendar), time: cutoff)
+        endKey = Day.sortKey(day: Day.key(end, calendar: calendar), time: cutoff)
+    }
+
+    func beforeStart(day: String?, time: String?) -> Bool {
+        guard let day else { return false }
+        return Day.sortKey(day: day, time: time ?? "07:00") < startKey
     }
 
     func contains(day: String?, time: String?) -> Bool {
@@ -328,30 +360,37 @@ struct SnapshotWeek {
     }
 
     func usesKeyDate(for task: TaskDetails) -> Bool {
-        !contains(day: task.due, time: task.dueTime) && contains(day: task.keyDate, time: task.keyTime)
+        !(task.status != .done && beforeStart(day: task.due, time: task.dueTime)) && !contains(day: task.due, time: task.dueTime) && contains(day: task.keyDate, time: task.keyTime)
     }
 }
 
 enum OverviewSection: String, CaseIterable, Identifiable {
     case overdue = "Overdue"
     case today = "Today"
-    case upcoming = "Upcoming"
+    case tomorrow = "Tomorrow"
+    case upcoming = "Later this week"
+    case milestones = "Past milestones"
     case later = "Later"
     case unscheduled = "No due date"
     case completed = "Completed"
 
     var id: Self { self }
 
-    static func group(_ tasks: [TaskDetails], now: Date, calendar: Calendar = Day.calendar) -> [Self: [TaskDetails]] {
+    static func group(_ tasks: [TaskDetails], now: Date, calendar: Calendar = Day.calendar, mode: WeekMode = .sunday) -> [Self: [TaskDetails]] {
         let today = Day.key(now, calendar: calendar)
         let weekEnd = calendar.date(byAdding: .day, value: 7, to: now)
             .map { Day.key($0, calendar: calendar) } ?? today
-        let week = SnapshotWeek(now: now, calendar: calendar)
+        let week = SnapshotWeek(now: now, calendar: calendar, mode: mode)
+        let tomorrow = Day.key(calendar.date(byAdding: .day, value: 1, to: now) ?? now, calendar: calendar)
+        let clock = Day.timeKey(now, calendar: calendar)
         return Dictionary(grouping: tasks) { task in
             if task.status == .done { return .completed }
-            let date = week.usesKeyDate(for: task) ? task.keyDate : task.due
+            let key = week.usesKeyDate(for: task)
+            let date = key ? task.keyDate : task.due
             guard let due = date else { return .unscheduled }
-            if due < today { return .overdue }
+            if !key && (due < today || (due == today && (task.dueTime ?? "24:00") < clock)) { return .overdue }
+            if due < today { return .milestones }
+            if due == tomorrow { return .tomorrow }
             if due == today { return .today }
             return due <= weekEnd ? .upcoming : .later
         }
@@ -387,7 +426,7 @@ extension TaskDetails {
     }
 }
 
-enum TaskSortField: String, CaseIterable {
+enum TaskSortField: String, CaseIterable, Codable {
     case title = "Title"
     case due = "Due date"
     case key = "Key date"
@@ -409,7 +448,19 @@ enum TaskSortField: String, CaseIterable {
     }
 }
 
-struct TaskSortRule: Equatable {
+struct TaskSortRule: Equatable, Codable {
+    private enum CodingKeys: CodingKey { case field, descending }
+    init(field: TaskSortField, order: SortOrder = .forward) { self.field = field; self.order = order }
+    init(from decoder: Decoder) throws {
+        let data = try decoder.container(keyedBy: CodingKeys.self)
+        field = try data.decode(TaskSortField.self, forKey: .field)
+        order = try data.decode(Bool.self, forKey: .descending) ? .reverse : .forward
+    }
+    func encode(to encoder: Encoder) throws {
+        var data = encoder.container(keyedBy: CodingKeys.self)
+        try data.encode(field, forKey: .field)
+        try data.encode(order == .reverse, forKey: .descending)
+    }
     var field: TaskSortField
     var order: SortOrder = .forward
 
