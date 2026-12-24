@@ -126,7 +126,7 @@ func checkWeeklySnapshot() throws {
     try check(TaskView.overview.visibleTasks(items, now: before, calendar: calendar).map(\.id) == [early.id],
               "Sunday before 7 belongs to the preceding snapshot")
     try check(Set(TaskView.overview.visibleTasks(items, now: boundary, calendar: calendar).map(\.id)) ==
-              Set([next.id, allDay.id, milestone.id]), "The new snapshot includes dates from Sunday at 7")
+              Set([early.id, next.id, allDay.id, milestone.id]), "The new snapshot carries overdue work across Sunday at 7")
     let week = SnapshotWeek(now: before, calendar: calendar)
     try check(calendar.component(.hour, from: week.start) == 7 && calendar.component(.hour, from: week.end) == 7,
               "Rollover uses 7 a.m. on both sides of daylight saving time")
@@ -242,3 +242,39 @@ func checkSortPriorities() throws {
 
 try checkSortPriorities()
 print("Passed multi-rule sorting and header priority checks")
+
+func checkFoundation() throws {
+    let cal = Day.calendar
+    let date = cal.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 9))!
+    let day = Day.key(date)
+    var timed = TaskDetails(title: "Quiz", due: day, dueTime: "09:00")
+    timed.setProgress(62)
+    timed.toggleCompletion()
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = TaskStore(url: directory.appendingPathComponent("Tasks.json"))
+    try store.save([timed])
+    var loaded = try store.load()[0]
+    loaded.toggleCompletion()
+    try check(loaded.progress == 62 && loaded.status == .inProgress, "Reopen after relaunch")
+    let query = WorkspaceIndex.Query(project: "", status: nil, term: "", order: [])
+    let index = WorkspaceIndex([loaded], mode: .monday)
+    try check(index.result(for: .overview, now: date, query: query).summary[.today] == 1, "Due minute")
+    try check(index.result(for: .overview, now: date.addingTimeInterval(60), query: query).summary[.overdue] == 1, "Late minute")
+    let rolling = SnapshotWeek(now: date, mode: .rolling)
+    try check(rolling.contains(day: "2026-12-20", time: "23:59") && !rolling.contains(day: "2026-12-21", time: nil), "Rolling week")
+    try check(SnapshotWeek(now: date, mode: .monday).start == cal.startOfDay(for: date), "Monday start")
+    let rules = [TaskSortRule(field: .project, order: .reverse), TaskSortRule(field: .due)]
+    try check(try JSONDecoder().decode([TaskSortRule].self, from: JSONEncoder().encode(rules)) == rules, "Persist sorts")
+    for n in 1...24 {
+        loaded.setProgress(n)
+        try store.save([loaded])
+    }
+    let files = try FileManager.default.contentsOfDirectory(at: store.backups, includingPropertiesForKeys: nil).sorted { $0.path < $1.path }
+    try check(files.count == 20, "Bounded backups")
+    try check(try TaskStore.importBackup(at: files.last!).tasks.first?.progress == 23, "Last backup is previous revision")
+    try check(try store.load()[0].progress == 24, "Current version")
+}
+try checkFoundation()
+print("Passed recovery, rotation, schedule, preference and deadline checks")

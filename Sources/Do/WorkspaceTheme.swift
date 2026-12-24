@@ -101,8 +101,8 @@ enum WorkspaceType {
 
     var size: CGFloat {
         switch self {
-        case .page: 42
-        case .metric: 28
+        case .page: 38
+        case .metric: 26
         case .panel, .wordmark: 24
         case .section: 17
         case .task: 15
